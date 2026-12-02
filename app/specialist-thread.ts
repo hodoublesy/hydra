@@ -169,7 +169,7 @@ export function deliverByRule(msg: InboundMessage, threadId: string): boolean {
   const at = specialist.threadId
   if (at === threadId) return false
   if (currentHydraConfig().specialists[name]?.sessions === 'per-conversation') return answer(threadId, `🚫 ${name} keeps a session for each conversation, which a Discord rule does not start: ask it in a thread of its own.`, msg.id)
-  if (!msg.isThread) return answer(threadId, `🚫 ${name} answers in a thread: turn on thread_reply for this channel.`, msg.id)
+  if (threadId === channelId) return answer(threadId, `🚫 ${name} answers in a thread: turn on thread_reply for this channel.`, msg.id)
   const liveId = at ? registry.getByThread(at) : undefined
   const live = liveId ? registry.get(liveId) : undefined
   const starting = [...holds].find(([held, h]) => h.specialist === name && held !== threadId)?.[0]

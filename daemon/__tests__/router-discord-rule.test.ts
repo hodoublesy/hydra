@@ -21,7 +21,9 @@ const PC_CHAN = '400000000000000003'
 const OP = '100000000000000001'
 const SPEC = 'ruled'
 const toml = `[specialists.${SPEC}]\nworkdir = "/tmp"\nkickoff = "be the specialist"\nhome_place = "discord:${RULE_CHAN}"\n\n[[rules]]\nplace = "discord:${RULE_CHAN}"\ntarget = "specialist:${SPEC}"\n\n[specialists.pc]\nworkdir = "/tmp"\nkickoff = "be the specialist"\nsessions = "per-conversation"\nhome_place = "discord:${PC_CHAN}"\n\n[[rules]]\nplace = "discord:${PC_CHAN}"\ntarget = "specialist:pc"\n`
-const hydra = () => setHydra({ operators: [OP], channels: { [RULE_CHAN]: { requireMention: false }, [OTHER_CHAN]: { requireMention: false }, [PC_CHAN]: { requireMention: false } }, specialists: toml })
+const channels = { [RULE_CHAN]: { requireMention: false }, [OTHER_CHAN]: { requireMention: false }, [PC_CHAN]: { requireMention: false } }
+const hydra = () => setHydra({ operators: [OP], channels, specialists: toml })
+const hydraWithThreadReply = () => setHydra({ operators: [OP], channels: { ...channels, [RULE_CHAN]: { requireMention: false, threadReply: true } }, specialists: toml })
 
 let onMessage: (msg: any) => Promise<void>
 const spies: Array<{ mockRestore(): void }> = []
@@ -39,6 +41,7 @@ beforeAll(async () => {
   spies.push(spyOn(gateway, 'send').mockImplementation((async () => ({ id: 'x' })) as any))
   spies.push(spyOn(gateway, 'typing').mockImplementation((async () => {}) as any))
   spies.push(spyOn(gateway, 'react').mockImplementation((async () => {}) as any))
+  spies.push(spyOn(gateway, 'startThreadOnMessage').mockImplementation((async () => `dr-opened-${++n}`) as any))
   spies.push(spyOn(transport, 'sendOrQueue').mockImplementation(((to: string, m: any) => { if (m.type === 'notification') landed.push({ to, content: m.content }) }) as any))
   hydra()
   ;(await import('../../app/router.js')).bindRouter()
@@ -145,6 +148,22 @@ test('a message in the channel itself (no thread) is told to turn on thread_repl
   expect(toMain()).toHaveLength(0)
   expect(said[0].text).toContain('thread_reply')
   expect(getSpecialist(SPEC)?.threadId).not.toBe(RULE_CHAN)
+})
+
+test('a top-level message with thread_reply on is handed off in the opened thread, not refused', async () => {
+  hydraWithThreadReply()
+  await onMessage({ id: `m${++n}`, channelId: RULE_CHAN, authorId: OP, authorUsername: 'u', content: 'what repos can you see?', isBot: false, isDM: false, isThread: false, attachments: [], createdAt: new Date() })
+  await settle()
+  expect(said.filter(s => s.text.includes('thread_reply'))).toHaveLength(0)
+  expect(spawns).toHaveLength(1)
+  const opened = getSpecialist(SPEC)?.threadId
+  expect(opened).toBeTruthy()
+  expect(opened).not.toBe(RULE_CHAN)
+  expect(spawns[0][3]).toMatchObject({ existingThreadId: opened, specialist: SPEC })
+  const started = registry.get(registry.getByThread(opened!)!)!
+  expect(landed.map(l => l.to)).toEqual([started.sessionId])
+  expect(landed[0].content).toContain('what repos can you see?')
+  expect(toMain()).toHaveLength(0)
 })
 
 test('a per-conversation specialist is not started by a rule', async () => {
