@@ -19,10 +19,15 @@
 import { copyFileSync, existsSync, readFileSync, renameSync } from 'fs'
 import { join } from 'path'
 import type { InboundMessage } from '../gateways/gateway.js'
-import type { SessionInfo } from '../sessions/registry.js'
+import { registry, type SessionInfo } from '../sessions/registry.js'
 import { STATE_DIR } from '../infra/config.js'
 import { ensureSpecialist, SpecialistError } from './specialist-deliver.js'
-import { specialistForThread } from '../sessions/specialists.js'
+import { getSpecialist, setSpecialistThread, specialistForThread } from '../sessions/specialists.js'
+import { occupancy } from '../sessions/session-reachability.js'
+import { occupied } from '../sessions/occupancy.js'
+import { currentHydraConfig } from '../infra/hydra-config.js'
+import { parsePlace, type Address } from '../config/types.js'
+import { route } from '../routing/route.js'
 import { atomicWriteFileSync, safeSend } from '../infra/util.js'
 import { on } from '../infra/event-bus.js'
 
@@ -130,6 +135,61 @@ export function holdForSpecialist(threadId: string, specialist: string, msg: Inb
   persist()
   // While a retry is pending the message waits for it: one retry chain per thread, one start at a time.
   if (!hold.draining && !hold.waiting) void drain(threadId, hold)
+}
+
+/**
+ * A message in a place a `[[rules]]` entry sends to a specialist. The Discord gateway does not go through the connector that
+ * applies rules elsewhere, so the router asks here: the message is the specialist's, not main's. Returns true when it was
+ * handled (handed off, or answered in `threadId` with why not), and the caller must not deliver it to main.
+ *
+ * A specialist lives in one thread (its pointer), and a restricted or write-confined one speaks only there, so a message is only
+ * ever handed off by binding `threadId` to a vacant specialist and holding the message for it, as an answer in its own thread is.
+ * Another thread in the place while the specialist is running or starting is told where it is. A direct message, a place no
+ * rule names, a thread another specialist owns, and one the specialist already fills (the ordinary thread path's) are not handled.
+ */
+export function deliverByRule(msg: InboundMessage, threadId: string): boolean {
+  const channelId = msg.isThread ? msg.parentChannelId : msg.channelId
+  if (msg.isDM || !channelId || !threadId) return false
+  const parsed = parsePlace(`discord:${channelId}`)
+  if (!parsed.ok) return false
+  let decision: ReturnType<typeof route>
+  try {
+    decision = route(currentHydraConfig(), { from: `discord:${msg.authorId}` as Address, at: [parsed.place], addressed: true })
+  } catch (err) {
+    process.stderr.write(`daemon: rule routing failed for ${channelId}: ${err}\n`)
+    return false
+  }
+  if (decision.fate === 'refused') return answer(threadId, `🚫 ${decision.why}`, msg.id)
+  if (decision.fate !== 'deliver' || decision.to === 'main') return false
+  const name = decision.to
+  const specialist = getSpecialist(name)
+  if (!specialist) return false
+  const owner = specialistForThread(threadId)
+  if (owner && owner !== name) return false
+  const at = specialist.threadId
+  if (at === threadId) return false
+  if (currentHydraConfig().specialists[name]?.sessions === 'per-conversation') return answer(threadId, `🚫 ${name} keeps a session for each conversation, which a Discord rule does not start: ask it in a thread of its own.`, msg.id)
+  if (threadId === channelId) return answer(threadId, `🚫 ${name} answers in a thread: turn on thread_reply for this channel.`, msg.id)
+  const liveId = at ? registry.getByThread(at) : undefined
+  const live = liveId ? registry.get(liveId) : undefined
+  const starting = [...holds].find(([held, h]) => h.specialist === name && held !== threadId)?.[0]
+  const elsewhere = live && occupied(occupancy(live)) ? at : starting
+  if (elsewhere) return answer(threadId, `${name} is already working in <#${elsewhere}>: ask it there.`, msg.id)
+  try {
+    setSpecialistThread(name, threadId)
+  } catch (err) {
+    process.stderr.write(`daemon: rule: could not bind specialist:${name} to thread ${threadId}: ${err}\n`)
+    return answer(threadId, `🚫 ${name} could not be started here: ${err instanceof Error ? err.message : err}`, msg.id)
+  }
+  process.stderr.write(`daemon: rule: ${channelId} → specialist:${name} (starting in thread ${threadId})\n`)
+  holdForSpecialist(threadId, name, msg)
+  return true
+}
+
+/** Say `text` in `threadId`, replying to `replyTo`; the message is handled either way. */
+function answer(threadId: string, text: string, replyTo: string): true {
+  void specialistThreadDeps.say(threadId, text, replyTo).catch(err => process.stderr.write(`daemon: rule: could not tell thread ${threadId}: ${err}\n`))
+  return true
 }
 
 async function drain(threadId: string, hold: Hold): Promise<void> {

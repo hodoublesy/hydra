@@ -44,7 +44,7 @@ import { RESPAWN_RE } from '../infra/recovery-selection.js'
 import { listTemplates, getTemplate } from './templates.js'
 import { markUserMessaged } from '../infra/home-status.js'
 import { specialistForThread } from '../sessions/specialists.js'
-import { holdForSpecialist, holdingFor, setHeldDelivery } from './specialist-thread.js'
+import { deliverByRule, holdForSpecialist, holdingFor, setHeldDelivery } from './specialist-thread.js'
 
 // Global command prefixes — gated on the operator (operatorIds). Thread-scoped
 // commands (fork, watch, build, respawn, resume) are excluded: those are
@@ -1177,11 +1177,9 @@ export function bindRouter(): void {
       // A specialist's own thread with nobody home: the operator's answer is the specialist's, never main's. It is held
       // and the specialist is started by the rule; the message then lands in its thread like any other.
       const owner = targetSessionId === 'main' && isAllowed ? specialistForThread(rtid) : undefined
-      if (owner) {
-        holdForSpecialist(rtid, owner, msg)
-        return
-      }
+      if (owner) { holdForSpecialist(rtid, owner, msg); return }
     }
+    if (targetSessionId === 'main' && deliverByRule(msg, effectiveChatId)) return
     if (targetSessionId === 'main' && !msg.isThread) noteMainChannel(msg.channelId)
     await enqueueUserMessage(msg, targetSessionId, effectiveChatId)
   })
