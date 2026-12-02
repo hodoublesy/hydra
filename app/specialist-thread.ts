@@ -139,14 +139,15 @@ export function holdForSpecialist(threadId: string, specialist: string, msg: Inb
 
 /**
  * A message in a place a `[[rules]]` entry sends to a specialist. The Discord gateway does not go through the connector that
- * applies rules elsewhere, so the router asks here: the message is the specialist's, not main's.
+ * applies rules elsewhere, so the router asks here: the message is the specialist's, not main's. Returns true when it was
+ * handled (handed off, or answered in `threadId` with why not), and the caller must not deliver it to main.
  *
- * The specialist's session is already running: `toLive` delivers to it (the ordinary thread path, with the message's own thread as
- * the reply target). Otherwise the message's thread becomes the specialist's, and the message is held for it and delivered once it
- * has started. Returns true when the message was handed off, and the caller must not deliver it to main.
- * A direct message is never routed by a rule, and neither is a place no rule names.
+ * A specialist lives in one thread (its pointer), and a restricted or write-confined one speaks only there, so a message is only
+ * ever handed off by binding `threadId` to a vacant specialist and holding the message for it, as an answer in its own thread is.
+ * Another thread in the place while the specialist is running or starting is told where it is. A direct message, a place no
+ * rule names, a thread another specialist owns, and one the specialist already fills (the ordinary thread path's) are not handled.
  */
-export function deliverByRule(msg: InboundMessage, threadId: string, toLive: (sessionId: string) => void): boolean {
+export function deliverByRule(msg: InboundMessage, threadId: string): boolean {
   const channelId = msg.isThread ? msg.parentChannelId : msg.channelId
   if (msg.isDM || !channelId || !threadId) return false
   const parsed = parsePlace(`discord:${channelId}`)
@@ -158,26 +159,36 @@ export function deliverByRule(msg: InboundMessage, threadId: string, toLive: (se
     process.stderr.write(`daemon: rule routing failed for ${channelId}: ${err}\n`)
     return false
   }
+  if (decision.fate === 'refused') return answer(threadId, `🚫 ${decision.why}`, msg.id)
   if (decision.fate !== 'deliver' || decision.to === 'main') return false
   const name = decision.to
-  const pointer = getSpecialist(name)?.threadId
-  const liveId = pointer ? registry.getByThread(pointer) : undefined
+  const specialist = getSpecialist(name)
+  if (!specialist) return false
+  const owner = specialistForThread(threadId)
+  if (owner && owner !== name) return false
+  const at = specialist.threadId
+  if (at === threadId) return false
+  if (currentHydraConfig().specialists[name]?.sessions === 'per-conversation') return answer(threadId, `🚫 ${name} keeps a session for each conversation, which a Discord rule does not start: ask it in a thread of its own.`, msg.id)
+  if (!msg.isThread) return answer(threadId, `🚫 ${name} answers in a thread: turn on thread_reply for this channel.`, msg.id)
+  const liveId = at ? registry.getByThread(at) : undefined
   const live = liveId ? registry.get(liveId) : undefined
-  if (live && occupied(occupancy(live))) {
-    process.stderr.write(`daemon: rule: ${channelId} → specialist:${name} (live ${live.tmuxName}, chat ${threadId})\n`)
-    live.lastActive = Date.now()
-    registry.debouncedPersist()
-    toLive(live.sessionId)
-    return true
-  }
+  const starting = [...holds].find(([held, h]) => h.specialist === name && held !== threadId)?.[0]
+  const elsewhere = live && occupied(occupancy(live)) ? at : starting
+  if (elsewhere) return answer(threadId, `${name} is already working in <#${elsewhere}>: ask it there.`, msg.id)
   try {
     setSpecialistThread(name, threadId)
   } catch (err) {
     process.stderr.write(`daemon: rule: could not bind specialist:${name} to thread ${threadId}: ${err}\n`)
-    return false
+    return answer(threadId, `🚫 ${name} could not be started here: ${err instanceof Error ? err.message : err}`, msg.id)
   }
   process.stderr.write(`daemon: rule: ${channelId} → specialist:${name} (starting in thread ${threadId})\n`)
   holdForSpecialist(threadId, name, msg)
+  return true
+}
+
+/** Say `text` in `threadId`, replying to `replyTo`; the message is handled either way. */
+function answer(threadId: string, text: string, replyTo: string): true {
+  void specialistThreadDeps.say(threadId, text, replyTo).catch(err => process.stderr.write(`daemon: rule: could not tell thread ${threadId}: ${err}\n`))
   return true
 }
 

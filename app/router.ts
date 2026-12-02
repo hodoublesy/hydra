@@ -1179,7 +1179,7 @@ export function bindRouter(): void {
       const owner = targetSessionId === 'main' && isAllowed ? specialistForThread(rtid) : undefined
       if (owner) { holdForSpecialist(rtid, owner, msg); return }
     }
-    if (targetSessionId === 'main' && deliverByRule(msg, effectiveChatId, id => enqueueUserMessage(msg, id, effectiveChatId))) return
+    if (targetSessionId === 'main' && deliverByRule(msg, effectiveChatId)) return
     if (targetSessionId === 'main' && !msg.isThread) noteMainChannel(msg.channelId)
     await enqueueUserMessage(msg, targetSessionId, effectiveChatId)
   })

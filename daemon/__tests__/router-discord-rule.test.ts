@@ -9,7 +9,7 @@ import { _setRecoveryDeps, _resetRecoveryDeps, reviveDeps } from '../../app/reco
 import { _resetBackoff } from '../../infra/recovery-backoff.js'
 import { _setDaemonStartedAtForTesting } from '../../sessions/occupancy.js'
 import { getSpecialist, setSpecialistThread } from '../../sessions/specialists.js'
-import { _resetHeld, specialistThreadDeps } from '../../app/specialist-thread.js'
+import { _resetHeld, heldCount, specialistThreadDeps } from '../../app/specialist-thread.js'
 import { fakeAdapter } from './test-harness.js'
 import { setHydra } from './test-hydra.js'
 
@@ -17,19 +17,22 @@ process.stderr.write = (() => true) as any
 
 const RULE_CHAN = '400000000000000001'
 const OTHER_CHAN = '400000000000000002'
+const PC_CHAN = '400000000000000003'
 const OP = '100000000000000001'
 const SPEC = 'ruled'
-const toml = `[specialists.${SPEC}]\nworkdir = "/tmp"\nkickoff = "be the specialist"\nhome_place = "discord:${RULE_CHAN}"\n\n[[rules]]\nplace = "discord:${RULE_CHAN}"\ntarget = "specialist:${SPEC}"\n`
-const hydra = () => setHydra({ operators: [OP], channels: { [RULE_CHAN]: { requireMention: false }, [OTHER_CHAN]: { requireMention: false } }, specialists: toml })
+const toml = `[specialists.${SPEC}]\nworkdir = "/tmp"\nkickoff = "be the specialist"\nhome_place = "discord:${RULE_CHAN}"\n\n[[rules]]\nplace = "discord:${RULE_CHAN}"\ntarget = "specialist:${SPEC}"\n\n[specialists.pc]\nworkdir = "/tmp"\nkickoff = "be the specialist"\nsessions = "per-conversation"\nhome_place = "discord:${PC_CHAN}"\n\n[[rules]]\nplace = "discord:${PC_CHAN}"\ntarget = "specialist:pc"\n`
+const hydra = () => setHydra({ operators: [OP], channels: { [RULE_CHAN]: { requireMention: false }, [OTHER_CHAN]: { requireMention: false }, [PC_CHAN]: { requireMention: false } }, specialists: toml })
 
 let onMessage: (msg: any) => Promise<void>
 const spies: Array<{ mockRestore(): void }> = []
 const landed: Array<{ to: string; content: string }> = []
 const spawns: any[][] = []
+const said: Array<{ threadId: string; text: string }> = []
 const sessions: string[] = []
 const threads: string[] = []
 const real = { ...specialistThreadDeps, threadExists: reviveDeps.threadExists }
 let n = 0
+let failSpawn: string | undefined
 
 beforeAll(async () => {
   spies.push(spyOn(gateway, 'onMessage').mockImplementation(((cb: any) => { onMessage = cb }) as any))
@@ -55,14 +58,15 @@ function occupy(threadId: string, o: { listening?: boolean } = {}): SessionInfo 
 }
 
 beforeEach(() => {
-  landed.length = 0; spawns.length = 0
+  landed.length = 0; spawns.length = 0; said.length = 0; failSpawn = undefined
   hydra()
   reviveDeps.threadExists = async () => true
   _setDaemonStartedAtForTesting(0)
   specialistThreadDeps.after = () => {}
-  specialistThreadDeps.say = async () => {}
+  specialistThreadDeps.say = async (threadId, text) => { said.push({ threadId, text }) }
   const spawn = async (...args: any[]) => {
     spawns.push(args)
+    if (failSpawn) throw new Error(failSpawn)
     const threadId = args[3]?.existingThreadId ?? `dr-new-${++n}`
     const info = occupy(threadId)
     return { name: info.tmuxName, sessionId: info.sessionId, threadId, url: '' }
@@ -97,16 +101,66 @@ test('a message in a rule\'s place with no specialist running starts it in that 
   expect(toMain()).toHaveLength(0)
 })
 
-test('a later thread in the place goes to the specialist already running, which is not started again', async () => {
+test('another thread in the place while the specialist runs elsewhere is told where, and the specialist is not started or messaged', async () => {
   const live = occupy('dr-thread-2', { listening: true })
-  transport.bridges.set(live.sessionId, { sessionId: live.sessionId, socket: { destroyed: false, write: () => true } } as any)
   setSpecialistThread(SPEC, 'dr-thread-2')
   await inThread('dr-thread-3', RULE_CHAN, 'second')
   await settle()
-  transport.bridges.delete(live.sessionId)
   expect(spawns).toHaveLength(0)
-  expect(landed.map(l => l.to)).toEqual([live.sessionId])
-  expect(landed[0].content).toContain('second')
+  expect(landed).toHaveLength(0)
+  expect(said).toHaveLength(1)
+  expect(said[0].threadId).toBe('dr-thread-3')
+  expect(said[0].text).toContain('<#dr-thread-2>')
+  expect(getSpecialist(SPEC)?.threadId).toBe('dr-thread-2')
+  expect(registry.get(live.sessionId)).toBeDefined()
+})
+
+test('a second thread while the first is still starting is told, and does not take the specialist\'s thread', async () => {
+  failSpawn = 'no seat'
+  await inThread('dr-thread-5', RULE_CHAN, 'first')
+  await settle()
+  expect(heldCount('dr-thread-5')).toBe(1)
+  said.length = 0
+  await inThread('dr-thread-6', RULE_CHAN, 'second')
+  await settle()
+  expect(getSpecialist(SPEC)?.threadId).toBe('dr-thread-5')
+  expect(heldCount('dr-thread-6')).toBe(0)
+  expect(said.map(s => s.threadId)).toEqual(['dr-thread-6'])
+  expect(said[0].text).toContain('<#dr-thread-5>')
+})
+
+test('a sender the specialist is not reachable by is refused in the thread, not handed to main', async () => {
+  await inThread('dr-thread-7', RULE_CHAN, 'hello', 'someone-else')
+  await settle()
+  expect(spawns).toHaveLength(0)
+  expect(landed).toHaveLength(0)
+  expect(said.map(s => s.threadId)).toEqual(['dr-thread-7'])
+  expect(said[0].text).toContain('🚫')
+})
+
+test('a message in the channel itself (no thread) is told to turn on thread_reply, and the channel is not bound', async () => {
+  await onMessage({ id: `m${++n}`, channelId: RULE_CHAN, authorId: OP, authorUsername: 'u', content: 'hi', isBot: false, isDM: false, isThread: false, attachments: [], createdAt: new Date() })
+  await settle()
+  expect(spawns).toHaveLength(0)
+  expect(toMain()).toHaveLength(0)
+  expect(said[0].text).toContain('thread_reply')
+  expect(getSpecialist(SPEC)?.threadId).not.toBe(RULE_CHAN)
+})
+
+test('a per-conversation specialist is not started by a rule', async () => {
+  await inThread('dr-thread-8', PC_CHAN)
+  await settle()
+  expect(spawns).toHaveLength(0)
+  expect(toMain()).toHaveLength(0)
+  expect(said[0].text).toContain('each conversation')
+})
+
+test('a thread another specialist owns stays that specialist\'s: the rule does not take it', async () => {
+  setSpecialistThread('pc', 'dr-thread-9')
+  await inThread('dr-thread-9', RULE_CHAN)
+  await settle()
+  expect(spawns.map(s => s[3]?.specialist)).toEqual(['pc'])
+  expect(getSpecialist(SPEC)?.threadId).not.toBe('dr-thread-9')
   expect(toMain()).toHaveLength(0)
 })
 
