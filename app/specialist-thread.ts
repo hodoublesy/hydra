@@ -19,10 +19,15 @@
 import { copyFileSync, existsSync, readFileSync, renameSync } from 'fs'
 import { join } from 'path'
 import type { InboundMessage } from '../gateways/gateway.js'
-import type { SessionInfo } from '../sessions/registry.js'
+import { registry, type SessionInfo } from '../sessions/registry.js'
 import { STATE_DIR } from '../infra/config.js'
 import { ensureSpecialist, SpecialistError } from './specialist-deliver.js'
-import { specialistForThread } from '../sessions/specialists.js'
+import { getSpecialist, setSpecialistThread, specialistForThread } from '../sessions/specialists.js'
+import { occupancy } from '../sessions/session-reachability.js'
+import { occupied } from '../sessions/occupancy.js'
+import { currentHydraConfig } from '../infra/hydra-config.js'
+import { parsePlace, type Address } from '../config/types.js'
+import { route } from '../routing/route.js'
 import { atomicWriteFileSync, safeSend } from '../infra/util.js'
 import { on } from '../infra/event-bus.js'
 
@@ -130,6 +135,50 @@ export function holdForSpecialist(threadId: string, specialist: string, msg: Inb
   persist()
   // While a retry is pending the message waits for it: one retry chain per thread, one start at a time.
   if (!hold.draining && !hold.waiting) void drain(threadId, hold)
+}
+
+/**
+ * A message in a place a `[[rules]]` entry sends to a specialist. The Discord gateway does not go through the connector that
+ * applies rules elsewhere, so the router asks here: the message is the specialist's, not main's.
+ *
+ * The specialist's session is already running: `toLive` delivers to it (the ordinary thread path, with the message's own thread as
+ * the reply target). Otherwise the message's thread becomes the specialist's, and the message is held for it and delivered once it
+ * has started. Returns true when the message was handed off, and the caller must not deliver it to main.
+ * A direct message is never routed by a rule, and neither is a place no rule names.
+ */
+export function deliverByRule(msg: InboundMessage, threadId: string, toLive: (sessionId: string) => void): boolean {
+  const channelId = msg.isThread ? msg.parentChannelId : msg.channelId
+  if (msg.isDM || !channelId || !threadId) return false
+  const parsed = parsePlace(`discord:${channelId}`)
+  if (!parsed.ok) return false
+  let decision: ReturnType<typeof route>
+  try {
+    decision = route(currentHydraConfig(), { from: `discord:${msg.authorId}` as Address, at: [parsed.place], addressed: true })
+  } catch (err) {
+    process.stderr.write(`daemon: rule routing failed for ${channelId}: ${err}\n`)
+    return false
+  }
+  if (decision.fate !== 'deliver' || decision.to === 'main') return false
+  const name = decision.to
+  const pointer = getSpecialist(name)?.threadId
+  const liveId = pointer ? registry.getByThread(pointer) : undefined
+  const live = liveId ? registry.get(liveId) : undefined
+  if (live && occupied(occupancy(live))) {
+    process.stderr.write(`daemon: rule: ${channelId} → specialist:${name} (live ${live.tmuxName}, chat ${threadId})\n`)
+    live.lastActive = Date.now()
+    registry.debouncedPersist()
+    toLive(live.sessionId)
+    return true
+  }
+  try {
+    setSpecialistThread(name, threadId)
+  } catch (err) {
+    process.stderr.write(`daemon: rule: could not bind specialist:${name} to thread ${threadId}: ${err}\n`)
+    return false
+  }
+  process.stderr.write(`daemon: rule: ${channelId} → specialist:${name} (starting in thread ${threadId})\n`)
+  holdForSpecialist(threadId, name, msg)
+  return true
 }
 
 async function drain(threadId: string, hold: Hold): Promise<void> {
